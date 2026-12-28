@@ -1,0 +1,22 @@
+{
+  "name": "pulseowl-integration-aws",
+  "version": "1.0.0",
+  "description": "PulseOwl AWS Integration, push-based AWS account service catalog data collector.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "bundle:aws-integration": "./scripts/bundle-aws-integration.sh"
+  },
+  "author": "Hamiware Engineering <engineering@hamiware.com>",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.33.0",
+  "dependencies": {
+    "@aws-sdk/client-elasticache": "3.1197.0",
+    "@aws-sdk/client-lambda": "3.1197.0",
+    "@aws-sdk/client-rds": "3.1197.0",
+    "@aws-sdk/client-ssm": "3.1197.0"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "8.10.166"
+  }
+}

@@ -1,0 +1,689 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Hamiware Pty Ltd
+# Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Create this stack within 60 minutes of opening this template. This stack deploys a Lambda collector that scans service metadata and sends minimal information to PulseOwl. It securely notifies PulseOwl on stack creation and deletion, stores an HMAC secret key in SSM Parameter Store for payload signing, and runs every 15 minutes via EventBridge Scheduler. To update the collector, delete this stack and create a new one with the latest version. Your PulseOwl data is preserved unless explicitly deleted in PulseOwl.
+
+Parameters:
+  WorkspaceId:
+    Type: String
+    Description: PulseOwl Workspace ID. DO NOT CHANGE THIS VALUE.
+  InstallationId:
+    Type: String
+    Description: Unique identifier for the installation. DO NOT CHANGE THIS VALUE.
+    MinLength: 1
+  HmacSecretKey:
+    Type: String
+    Description: Secret key used to sign collector payloads. DO NOT CHANGE THIS VALUE.
+    NoEcho: true
+    MinLength: 1
+  InstallationJWT:
+    Type: String
+    Description: JWT used to verify the installation request. DO NOT CHANGE THIS VALUE.
+    NoEcho: true
+    MinLength: 1
+  CollectorDataApiEndpoint:
+    Type: String
+    Description: The API endpoint for the PulseOwl collector to send data to. DO NOT CHANGE THIS VALUE.
+    AllowedPattern: '^https://.+'
+    ConstraintDescription: Must be a valid HTTPS URL starting with https://.
+  LambdaArtifactsS3Bucket:
+    Type: String
+    Description: The S3 bucket name where the Lambda function ZIP files are stored. DO NOT CHANGE THIS VALUE.
+  InstallationReportEndpoint:
+    Type: String
+    Description: Endpoint for PulseOwl integration installation reporting. DO NOT CHANGE THIS VALUE.
+    AllowedPattern: '^https://.+'
+    ConstraintDescription: Must be a valid HTTPS URL starting with https://.
+
+Mappings:
+  CommonTags:
+    TagMap:
+      Managed: 'true'
+      Component: 'collector'
+      TemplateVersion: '1.5.1'
+      Monitor: 'false'
+
+Resources:
+  SSMParameterHelperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub
+        - 'PulseOwlSSMHelperRole-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SSMParameterHelperLambdaLoggingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt SSMParameterHelperLogGroup.Arn
+        - PolicyName: SSMParameterHelperPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Uses the default AWS-managed aws/ssm KMS key, whose key policy already allows same-account access via SSM
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:AddTagsToResource
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pulseowl/${AWS::StackName}-${Suffix}/hmac-secret'
+                  - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'ssm-helper'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  SSMParameterHelperLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/lambda/pulseowl-ssmhelper-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      RetentionInDays: 30
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'ssm-helper'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  SSMParameterHelperLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: SSMParameterHelperLogGroup
+    Properties:
+      Description: >
+        Managed by PulseOwl. This Lambda function is used to create and manage SSM parameters for the PulseOwl collector.
+      FunctionName: !Sub
+        - 'pulseowl-ssmhelper-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Handler: index.handler
+      Role: !GetAtt SSMParameterHelperRole.Arn
+      Runtime: nodejs26.x
+      Timeout: 120 # Should be <= ServiceTimeout in Custom Resource
+      Code:
+        ZipFile: |
+          const response = require('cfn-response');
+          const { SSMClient, PutParameterCommand, DeleteParameterCommand } = require("@aws-sdk/client-ssm");
+
+          exports.handler = async function(event, context) {
+            const props = event.ResourceProperties;
+
+            // Redact sensitive values (HMAC secret and presigned CloudFormation ResponseURL)
+            const redact = (obj, key) => (obj && obj[key] !== undefined ? { ...obj, [key]: '[REDACTED]' } : obj);
+            console.log("Request Received:\n", JSON.stringify({
+              ...redact(event, 'ResponseURL'),
+              ResourceProperties: redact(event.ResourceProperties, 'Value'),
+              OldResourceProperties: redact(event.OldResourceProperties, 'Value'),
+            }));
+
+            const ssmClient = new SSMClient();
+            // Stable Physical ID for CloudFormation
+            const physicalResourceId = event.PhysicalResourceId || `ssm-${event.StackId}-${event.LogicalResourceId}`;
+
+            // Determine parameter name: Use provided Name, default if missing
+            const paramName = props.Name || `/cfn-default/${event.StackName}/${event.LogicalResourceId}`;
+            console.log(`Operating on SSM Parameter Name: ${paramName}`);
+
+            const cfnRespData = { Name: paramName };
+
+            try {
+              if (event.RequestType === "Create" || event.RequestType === "Update") {
+                console.log(`Processing ${event.RequestType} request...`);
+                // Build params without the secret value so they can be logged safely
+                const params = {
+                  Name: paramName,
+                  Type: "SecureString",
+                  Overwrite: event.RequestType === "Update",
+                  DataType: props.DataType || 'text',
+                  Tier: props.Tier || 'Standard'
+                };
+                if (props.Description) params.Description = props.Description;
+                if (props.KeyId) params.KeyId = props.KeyId; // Use specific KMS key if provided
+                if (props.AllowedPattern) params.AllowedPattern = props.AllowedPattern;
+                if (props.Tags) params.Tags = props.Tags; // Pass tags if provided
+
+                console.log("PutParameter params:", JSON.stringify(params, null, 2));
+                // Add the secret value only for the API call
+                const command = new PutParameterCommand({...params, Value: props.Value});
+                const ssmResponse = await ssmClient.send(command);
+                console.log("PutParameter response:", ssmResponse);
+                cfnRespData.Version = ssmResponse.Version;
+                cfnRespData.Tier = ssmResponse.Tier;
+
+              } else if (event.RequestType === "Delete") {
+                console.log("Processing Delete request...");
+                // Only delete if we have a physicalResourceId that looks like it was created by us
+                // and matches the expected paramName format (prevents accidental deletion if PhysicalResourceId is different)
+                // Check if ID seems managed by this resource
+                if (physicalResourceId.startsWith('ssm-') || physicalResourceId === paramName) {
+                   try {
+                      const command = new DeleteParameterCommand({ Name: paramName });
+                      console.log("DeleteParameter params:", { Name: paramName });
+                      await ssmClient.send(command);
+                      console.log(`Parameter ${paramName} deleted successfully.`);
+                   } catch (err) {
+                      // If parameter not found during delete, it's safe to ignore
+                      if (err.name === 'ParameterNotFound') {
+                          console.log(`Parameter ${paramName} not found, deletion skipped.`);
+                      } else {
+                          throw err;
+                      }
+                   }
+                } else {
+                    console.log(`PhysicalResourceId (${physicalResourceId}) does not match expected pattern or paramName (${paramName}), skipping delete.`);
+                }
+              }
+
+              console.log("Sending SUCCESS signal to CloudFormation");
+              // Use paramName as physicalResourceId on success
+              await response.send(event, context, response.SUCCESS, cfnRespData, paramName);
+
+            } catch (error) {
+              console.error("Error processing request:", error);
+              console.log("Sending FAILED signal to CloudFormation");
+              // Keep old PhysicalResourceId on failure
+              await response.send(event, context, response.FAILED, { ...cfnRespData, Error: error.message }, physicalResourceId);
+            }
+          };
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'ssm-helper'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlHmacSecretParameter:
+    Type: Custom::CfnParamStore
+    Properties:
+      ServiceToken: !GetAtt SSMParameterHelperLambda.Arn
+      ServiceTimeout: 120 # Should be >= Lambda Timeout
+      Name: !Sub
+        - '/pulseowl/${AWS::StackName}-${Suffix}/hmac-secret'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Description: !Sub 'HMAC Secret Key for PulseOwl Collector (Stack: ${AWS::StackName})'
+      Value: !Ref HmacSecretKey
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlCollectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub
+        - 'PulseOwlCollectorRole-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Description: >
+        This read-only role is used by the PulseOwl collector Lambda function to scan AWS services and publish service catalog data to PulseOwl.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PulseOwlCollectorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Permissions are strictly read-only for service catalog discovery.
+              # Note: Standard read-only list/describe actions often require Resource: "*"
+              # to discover resources across the account.
+              # This policy limits actions to read-only operations, not specific resource paths.
+              # This means read-only access to metadata about databases, cache clusters, and
+              # functions in the account. This policy is applied to a lambda running within
+              # your account, not any third-party resources.
+
+              # Allow Lambda logging to CloudWatch
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt PulseOwlCollectorLogGroup.Arn
+
+              # Allow discovery of RDS/Aurora databases and related status
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBClusters
+                  - rds:DescribePendingMaintenanceActions
+                  - rds:ListTagsForResource
+                Resource: '*'
+
+              # Allow discovery of ElastiCache clusters and related status
+              - Effect: Allow
+                Action:
+                  - elasticache:DescribeCacheClusters
+                  - elasticache:DescribeReplicationGroups
+                  - elasticache:DescribeServerlessCaches
+                  - elasticache:DescribeServiceUpdates
+                  - elasticache:DescribeUpdateActions
+                  - elasticache:ListTagsForResource
+                Resource: '*'
+
+              # Allow discovery of Lambda functions and metadata
+              - Effect: Allow
+                Action:
+                  - lambda:ListFunctions
+                  - lambda:ListTags
+                Resource: '*'
+
+              # Allow reading the HMAC secret from SSM Parameter Store
+              # Uses the default AWS-managed aws/ssm KMS key, whose key policy already allows same-account decryption via SSM
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PulseOwlHmacSecretParameter.Name}'
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlCollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/lambda/pulseowl-collector-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      RetentionInDays: 7
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlCollector:
+    Type: AWS::Lambda::Function
+    DependsOn: PulseOwlCollectorLogGroup
+    Properties:
+      Description: >
+        Managed by PulseOwl. This Lambda function collects AWS resources metadata and publishes it to PulseOwl.
+      Architectures: ['arm64']
+      FunctionName: !Sub
+        - 'pulseowl-collector-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Role: !GetAtt PulseOwlCollectorRole.Arn
+      Runtime: nodejs26.x
+      Handler: index.handler
+      Code:
+        S3Bucket: !Sub '${LambdaArtifactsS3Bucket}-${AWS::Region}'
+        S3Key: pulseowl-collector-v1.x.x.zip
+      Timeout: 600
+      MemorySize: 512
+      Environment:
+        Variables:
+          WORKSPACE_ID: !Ref WorkspaceId
+          INSTALLATION_ID: !Ref InstallationId
+          COLLECTOR_DATA_ENDPOINT: !Ref CollectorDataApiEndpoint
+          SSM_PARAM_NAME_HMAC_SECRET: !GetAtt PulseOwlHmacSecretParameter.Name
+          CF_TEMPLATE_VERSION: !FindInMap [CommonTags, TagMap, TemplateVersion]
+          BATCH_SIZE: 50
+          PAGE_SIZE: 40
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub
+        - 'pulseowl-schedules-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub
+        - 'PulseOwlSchedulerRole-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Description: >
+        This role is assumed by EventBridge Scheduler exclusively to invoke the PulseOwl collector Lambda function.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:SourceArn: !GetAtt PulseOwlScheduleGroup.Arn
+      Policies:
+        - PolicyName: PulseOwlSchedulerInvokeCollectorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt PulseOwlCollector.Arn
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: !FindInMap [CommonTags, TagMap, Component]
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlCollectorScheduler:
+    Type: AWS::Scheduler::Schedule
+    Metadata:
+      Comment: "If stack creation fails here, it's likely because the schedule group limit (500) has been reached in this account. Please request a quota increase for 'Number of schedule groups per region'."
+    Properties:
+      GroupName: !Ref PulseOwlScheduleGroup
+      Description: >
+        Managed by Cloudformation. This schedule triggers the PulseOwl collector Lambda function every 15 minutes. It is used to scan AWS services and publish service catalog data to PulseOwl. Retry policy is set to 2 attempts with a maximum event age of 5 minutes.
+      Name: !Sub
+        - 'pulseowl-collector-schedule-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      ScheduleExpression: rate(15 minutes)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt PulseOwlCollector.Arn
+        RoleArn: !GetAtt PulseOwlSchedulerRole.Arn
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 300
+
+  PulseOwlInstallationNotifierLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub
+        - 'PulseOwlInstallNotifierRole-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PulseOwlInstallationNotifierLambdaLoggingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt PulseOwlInstallationNotifierLogGroup.Arn
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'installation-notifier'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlInstallationNotifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/lambda/pulseowl-install-notify-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      RetentionInDays: 30
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'installation-notifier'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlInstallationNotifierLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: PulseOwlInstallationNotifierLogGroup
+    Properties:
+      Description: >
+        Managed by PulseOwl. This Lambda function is triggered by a CloudFormation when the PulseOwl integration is installed or uninstalled so it can notify the PulseOwl backend.
+      FunctionName: !Sub
+        - 'pulseowl-install-notify-${Suffix}'
+        - Suffix: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+      Handler: index.handler
+      Role: !GetAtt PulseOwlInstallationNotifierLambdaRole.Arn
+      Runtime: nodejs26.x
+      Timeout: 120 # Should be long enough for API call + backend processing + margin
+      Code:
+        ZipFile: |
+          // This Lambda is triggered by a CloudFormation Custom Resource.
+          // It forwards installation details, including a JWT, to a specified backend endpoint
+          // and then signals CloudFormation SUCCESS or FAILURE based on the backend's response.
+          const https = require('https');
+          const cfnResponse = require('cfn-response');
+
+          exports.handler = async (event, context) => {
+            // Extract properties passed from the Custom Resource in the CloudFormation template
+            const props = event.ResourceProperties;
+            const {
+              InstallationJWT: installationJWT,
+              InstallationReportEndpoint: installationReportEndpoint,
+              CfTemplateVersion: cfTemplateVersion,
+              WorkspaceId: workspaceId,
+              AwsAccountId: awsAccountId,
+              AwsRegion: awsRegion
+            } = props;
+
+            // Determine a stable PhysicalResourceId for CloudFormation.
+            // For Create, generate a new one. For Update/Delete, reuse the one from the event.
+            let physicalResourceId = event.PhysicalResourceId;
+            if (event.RequestType === "Create" && !physicalResourceId) {
+              physicalResourceId = `pulseowl-integ-${awsAccountId}-${workspaceId}-${event.LogicalResourceId}`;
+            }
+
+            // Construct the payload to send to the backend service.
+            const payloadToBackend = JSON.stringify({
+              jwt: installationJWT,
+              awsAccountId: awsAccountId,
+              awsRegion: awsRegion,
+              cfTemplateVersion: cfTemplateVersion,
+              workspaceId,
+              requestType: event.RequestType // 'Create', 'Update', or 'Delete'
+            });
+
+            try {
+              console.log(`Notifying backend for RequestType: ${event.RequestType} at endpoint: ${installationReportEndpoint}`);
+
+              const HTTPS_TIMEOUT_MS = 30000;
+              const backendResponseData = await new Promise((resolve, reject) => {
+                const endpointUrl = new URL(installationReportEndpoint); // Standard URL parsing
+                const options = {
+                  method: 'POST',
+                  hostname: endpointUrl.hostname,
+                  port: endpointUrl.port || undefined,
+                  path: endpointUrl.pathname + endpointUrl.search,
+                  timeout: HTTPS_TIMEOUT_MS,
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(payloadToBackend)
+                  },
+                };
+
+                const req = https.request(options, (res) => {
+                  let responseBody = '';
+                  res.on('data', (chunk) => responseBody += chunk);
+                  res.on('error', (error) => {
+                    console.error("Error reading HTTPS response from backend:", error);
+                    reject(error);
+                  });
+                  res.on('end', () => {
+                    console.log(`Backend Response Status: ${res.statusCode}`);
+                    console.log(`Backend Response Body: ${responseBody}`);
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                      try {
+                        // Attempt to parse JSON from backend.
+                        // If backend returns non-JSON or empty body for success, provide a default.
+                        resolve(responseBody ? JSON.parse(responseBody) : {});
+                      } catch (parseError) {
+                        console.warn("Could not parse backend JSON response, using raw body. Error:", parseError.message);
+                        // For CFN, it's often best to provide some data, even if just an indicator of parsing issue.
+                        resolve({ _rawBodyFromBackend: responseBody, _parseError: parseError.message });
+                      }
+                    } else {
+                      // Backend indicated an error.
+                      reject(new Error(`Backend service failed for ${event.RequestType} with status ${res.statusCode}: ${responseBody}`));
+                    }
+                  });
+                });
+
+                req.on('error', (error) => {
+                  console.error("Error making HTTPS request to backend:", error);
+                  reject(error); // Network errors, DNS issues etc.
+                });
+
+                req.on('timeout', () => {
+                  console.error(`HTTPS request to backend timed out after ${HTTPS_TIMEOUT_MS}ms`);
+                  req.destroy();
+                  reject(new Error(`HTTPS request timed out after ${HTTPS_TIMEOUT_MS}ms`));
+                });
+
+                req.write(payloadToBackend);
+                req.end();
+              });
+
+              // For Delete operations, always signal SUCCESS to CloudFormation to prevent stuck stacks,
+              // even if the backend notification encountered an issue (which would be logged).
+              if (event.RequestType === "Delete") {
+                  console.log("Delete operation: Signaling SUCCESS to CloudFormation.");
+                  await cfnResponse.send(event, context, cfnResponse.SUCCESS, backendResponseData, physicalResourceId);
+              } else {
+                  // For Create and Update, the success of the backend call determines CFN success.
+                  console.log("Create/Update operation: Signaling SUCCESS to CloudFormation.");
+                  await cfnResponse.send(event, context, cfnResponse.SUCCESS, backendResponseData, physicalResourceId);
+              }
+
+            } catch (error) {
+              console.error(`Error processing installation notification for ${event.RequestType}:`, error);
+
+              // For Delete requests, even if the primary logic fails (e.g., backend call error),
+              // still attempt to send SUCCESS to CloudFormation to allow stack deletion.
+              if (event.RequestType === "Delete") {
+                console.warn("Error occurred during Delete notification, but signaling SUCCESS to CloudFormation. Error:", error.message);
+                await cfnResponse.send(event, context, cfnResponse.SUCCESS, { WarningFromLambda: `Backend notification for DELETE failed: ${error.message}` }, physicalResourceId);
+              } else {
+                // For Create/Update, a failure means the operation was not successful.
+                console.error("Create/Update operation: Signaling FAILED to CloudFormation.");
+                await cfnResponse.send(event, context, cfnResponse.FAILED, { Error: error.message || String(error) }, physicalResourceId);
+              }
+            }
+          };
+      Tags:
+        - Key: 'pulseowl:managed'
+          Value: !FindInMap [CommonTags, TagMap, Managed]
+        - Key: 'pulseowl:component'
+          Value: 'installation-notifier'
+        - Key: 'pulseowl:template-version'
+          Value: !FindInMap [CommonTags, TagMap, TemplateVersion]
+        - Key: 'pulseowl:workspace-id'
+          Value: !Ref WorkspaceId
+        - Key: 'pulseowl:monitor'
+          Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  PulseOwlInstallationReporter:
+    Type: Custom::PulseOwlInstallationReporter
+    DependsOn: PulseOwlCollectorScheduler
+    Properties:
+      ServiceToken: !GetAtt PulseOwlInstallationNotifierLambda.Arn
+      ServiceTimeout: 120 # Should be >= Lambda Timeout
+      # Data to report
+      InstallationJWT: !Ref InstallationJWT
+      InstallationReportEndpoint: !Ref InstallationReportEndpoint
+      CfTemplateVersion: !FindInMap [CommonTags, TagMap, TemplateVersion]
+      WorkspaceId: !Ref WorkspaceId
+      AwsAccountId: !Ref AWS::AccountId
+      AwsRegion: !Ref AWS::Region
+
+Outputs:
+  Message:
+    Description: Integration deployed. PulseOwl will begin collecting data.
+    Value: !Sub 'Workspace ${WorkspaceId} linked to AWS Account ID ${AWS::AccountId} in region ${AWS::Region}'

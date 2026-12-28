@@ -1,0 +1,6 @@
+# Local installs and the Lambda ZIP from ./scripts/bundle-aws-integration.sh
+node_modules/
+dist/
+
+# macOS
+.DS_Store
