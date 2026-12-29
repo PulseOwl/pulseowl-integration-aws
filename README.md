@@ -41,13 +41,14 @@ The integration is installed from PulseOwl via an AWS CloudFormation Quick-Creat
 Each template pins one collector ZIP. `PulseOwlCollector` loads `pulseowl-collector-v<version>.zip`, and `PulseOwlCollectorVersion` only publishes a Lambda version if Lambda's SHA-256 of that ZIP equals the `CollectorCodeSha256` parameter. If they differ, stack creation fails and rolls back before the schedule is created. The schedule only invokes that verified version.
 
 1. On the CloudFormation review page, check that `CollectorCodeSha256` matches the **AWS Lambda CodeSha256** in the [release notes](https://github.com/PulseOwl/pulseowl-integration-aws/releases) for that collector version.
-2. To check the ZIP yourself, download it from the regional bucket (in production, `LambdaArtifactsS3Bucket` is `pulseowl-integration-aws`) and compare it with the matching release tag:
+2. To check the ZIP yourself, download it from the regional bucket (in production, `LambdaArtifactsS3Bucket` is `pulseowl-integration-aws`) and compare it with the matching release and tag. Releases are immutable: the attached ZIP and the tag cannot be changed after publication, and GitHub signs an attestation for them.
 
    ```bash
    V=1.5.1      # collector version, from the template's S3Key
    R=us-east-1  # AWS region
    curl -fsSLO "https://pulseowl-integration-aws-$R.s3.$R.amazonaws.com/pulseowl-collector-v$V.zip"
    openssl dgst -sha256 -binary "pulseowl-collector-v$V.zip" | openssl base64   # equals CollectorCodeSha256
+   gh release verify-asset "collector-v$V" "pulseowl-collector-v$V.zip" -R PulseOwl/pulseowl-integration-aws   # same as the release asset
 
    git checkout "collector-v$V"
    unzip -q "pulseowl-collector-v$V.zip" -d /tmp/pulseowl-audit
