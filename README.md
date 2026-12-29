@@ -36,39 +36,43 @@ The integration is installed from PulseOwl via an AWS CloudFormation Quick-Creat
 
 ## Auditing & Self-Hosting the Collector Package
 
-### Verify the deployed S3 artifact
+### Verify the collector package
 
-When you launch the stack from PulseOwl, the `LambdaArtifactsS3Bucket` parameter shows the public S3 bucket prefix used to load the Lambda ZIP (in production, `pulseowl-integration-aws`):
+Each template pins one collector ZIP. `PulseOwlCollector` loads `pulseowl-collector-v<version>.zip`, and `PulseOwlCollectorVersion` only publishes a Lambda version if Lambda's SHA-256 of that ZIP equals the `CollectorCodeSha256` parameter. If they differ, stack creation fails and rolls back before the schedule is created. The schedule only invokes that verified version.
 
-```text
-https://<LambdaArtifactsS3Bucket>-<aws-region>.s3.<aws-region>.amazonaws.com/pulseowl-collector-v1.x.x.zip
-```
+1. On the CloudFormation review page, check that `CollectorCodeSha256` matches the **AWS Lambda CodeSha256** in the [release notes](https://github.com/PulseOwl/pulseowl-integration-aws/releases) for that collector version.
+2. To check the ZIP yourself, download it from the regional bucket (in production, `LambdaArtifactsS3Bucket` is `pulseowl-integration-aws`) and compare it with the matching release tag:
 
-You can download the exact ZIP that CloudFormation deploys and diff it directly against this repository. For example, using `us-east-1`:
+   ```bash
+   V=1.5.1      # collector version, from the template's S3Key
+   R=us-east-1  # AWS region
+   curl -fsSLO "https://pulseowl-integration-aws-$R.s3.$R.amazonaws.com/pulseowl-collector-v$V.zip"
+   openssl dgst -sha256 -binary "pulseowl-collector-v$V.zip" | openssl base64   # equals CollectorCodeSha256
 
-```bash
-curl -fsSLO "https://pulseowl-integration-aws-us-east-1.s3.us-east-1.amazonaws.com/pulseowl-collector-v1.x.x.zip"
-unzip -q pulseowl-collector-v1.x.x.zip -d /tmp/pulseowl-audit
-
-diff -u src/collectors/pulseowl-collector-v1.js /tmp/pulseowl-audit/index.js
-diff -u package.json /tmp/pulseowl-audit/package.json
-```
+   git checkout "collector-v$V"
+   unzip -q "pulseowl-collector-v$V.zip" -d /tmp/pulseowl-audit
+   diff -u src/collectors/pulseowl-collector-v1.js /tmp/pulseowl-audit/index.js
+   diff -u package.json /tmp/pulseowl-audit/package.json
+   diff -u pnpm-lock.yaml /tmp/pulseowl-audit/pnpm-lock.yaml
+   ```
 
 ### Build and host in your own S3 bucket (optional)
 
 If your security policy requires deploying Lambda code exclusively from your own S3 buckets, you can build the ZIP directly from this repository and point the CloudFormation template to your bucket:
 
-1. Build the bundle (requires Node.js, `pnpm`, and `zip`):
+1. Check out the release tag you want to deploy (for example `collector-v1.5.1`) and build the bundle (requires Node.js, `pnpm`, `zip`, and `openssl`):
 
    ```bash
    ./scripts/bundle-aws-integration.sh v1
    ```
 
-   This creates `dist/pulseowl-collector-v1.x.x.zip`.
+   This creates `dist/pulseowl-collector-v<version>.zip` and prints its `CodeSha256`.
 
-2. Upload `pulseowl-collector-v1.x.x.zip` to an S3 bucket in the target AWS region named `<your-bucket-prefix>-<aws-region>` (for example, `acme-pulseowl-artifacts-us-east-1` with object key `pulseowl-collector-v1.x.x.zip`).
+2. Upload the ZIP, keeping its file name as the object key, to an S3 bucket in the target AWS region named `<your-bucket-prefix>-<aws-region>` (for example, `acme-pulseowl-artifacts-us-east-1`).
 
-3. When creating the CloudFormation stack, set the `LambdaArtifactsS3Bucket` parameter to `<your-bucket-prefix>` **without** the `-<aws-region>` suffix (the template appends `-${AWS::Region}` automatically).
+3. When creating the CloudFormation stack:
+   - Set `LambdaArtifactsS3Bucket` to `<your-bucket-prefix>` **without** the `-<aws-region>` suffix (the template appends `-${AWS::Region}` automatically).
+   - Set `CollectorCodeSha256` to the `CodeSha256` printed by the build. Your build won't match PulseOwl's published hash, because ZIP files include build timestamps.
 
 ---
 

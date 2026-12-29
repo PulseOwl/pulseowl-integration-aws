@@ -1,6 +1,5 @@
 {
   "name": "pulseowl-integration-aws",
-  "version": "1.0.0",
   "description": "PulseOwl AWS Integration, push-based AWS account service catalog data collector.",
   "type": "module",
   "main": "index.js",

@@ -3,39 +3,52 @@ set -e # Exit immediately if a command exits with a non-zero status.
 
 # --- Argument Validation ---
 if [ -z "$1" ]; then
-  echo "Error: Version argument is required. Usage: $0 vX (e.g., v1)" >&2
+  echo "Error: Major version argument is required. Usage: $0 vX (e.g., v1)" >&2
   exit 1
 fi
 
-VERSION_ARG="$1"
+MAJOR_VERSION="$1"
 
 # Validate vX format (e.g., v1, v12)
-if ! echo "$VERSION_ARG" | grep -Eq '^v[0-9]+$'; then
-  echo "Error: Version argument must be in vX format (e.g., v1). Got: $VERSION_ARG" >&2
+if ! echo "$MAJOR_VERSION" | grep -Eq '^v[0-9]+$'; then
+  echo "Error: Major version argument must be in vX format (e.g., v1). Got: $MAJOR_VERSION" >&2
   exit 1
 fi
-
-VERSION="$VERSION_ARG" # Use the validated argument
 
 # --- Variables ---
 # Resolve package root relative to this script so it works from any working directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
-SOURCE_FILE_BASENAME="pulseowl-collector-${VERSION}.js"
+SOURCE_FILE_BASENAME="pulseowl-collector-${MAJOR_VERSION}.js"
 SOURCE_FILE_PATH="src/collectors/${SOURCE_FILE_BASENAME}"
 BUNDLE_DIR="dist"
-ZIP_FILE_NAME="pulseowl-collector-${VERSION}.x.x.zip" # Created inside BUNDLE_DIR (dist/)
 
 # --- Precondition: Check if source file exists ---
 if [ ! -f "$SOURCE_FILE_PATH" ]; then
-  echo "Error: Source file '${SOURCE_FILE_PATH}' not found for version '${VERSION}'." >&2
+  echo "Error: Source file '${SOURCE_FILE_PATH}' not found for major version '${MAJOR_VERSION}'." >&2
   echo "Please ensure it exists and the version argument is correct." >&2
   exit 1
 fi
 
+# --- Full version from COLLECTOR_VERSION, so the ZIP name always matches the bundled code ---
+COLLECTOR_VERSION_PATTERN="^const COLLECTOR_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)';$"
+VERSION_MATCH_COUNT="$(grep -cE "$COLLECTOR_VERSION_PATTERN" "$SOURCE_FILE_PATH" || true)"
+if [ "$VERSION_MATCH_COUNT" != "1" ]; then
+  echo "Error: Expected exactly one \"const COLLECTOR_VERSION = 'X.Y.Z';\" line in '${SOURCE_FILE_PATH}', found ${VERSION_MATCH_COUNT}." >&2
+  exit 1
+fi
+COLLECTOR_VERSION="$(sed -nE "s/${COLLECTOR_VERSION_PATTERN}/\1/p" "$SOURCE_FILE_PATH")"
+
+if [ "v${COLLECTOR_VERSION%%.*}" != "$MAJOR_VERSION" ]; then
+  echo "Error: COLLECTOR_VERSION '${COLLECTOR_VERSION}' does not belong to major version '${MAJOR_VERSION}'." >&2
+  exit 1
+fi
+
+ZIP_FILE_NAME="pulseowl-collector-v${COLLECTOR_VERSION}.zip" # Created inside BUNDLE_DIR (dist/)
+
 # --- Commands ---
-echo "Bundling collector version based on ${VERSION} (source: ${SOURCE_FILE_BASENAME})..."
+echo "Bundling collector ${COLLECTOR_VERSION} (source: ${SOURCE_FILE_BASENAME})..."
 echo "Source file: ${SOURCE_FILE_PATH}"
 echo "Output ZIP: ${ZIP_FILE_NAME}"
 
@@ -56,6 +69,8 @@ echo "Installing production dependencies in '${BUNDLE_DIR}'..."
 echo "Cleaning up unnecessary files in '${BUNDLE_DIR}'..."
 rm -rf "${BUNDLE_DIR}/.pnpm-store" || true
 rm -f "${BUNDLE_DIR}/pnpm-workspace.yaml"
+# pnpm state files are not used at runtime and contain build timestamps and absolute build paths
+rm -f "${BUNDLE_DIR}/node_modules/.modules.yaml" "${BUNDLE_DIR}/node_modules/.pnpm-workspace-state-v1.json"
 
 # Additional files to include in the bundle
 echo "Copy additional files to '${BUNDLE_DIR}'..."
@@ -66,5 +81,10 @@ echo "Creating ZIP file '${ZIP_FILE_NAME}'..."
 # 'cd' into BUNDLE_DIR so archive paths start at the Lambda root
 (cd "${BUNDLE_DIR}" && zip -r -q "./${ZIP_FILE_NAME}" ./*)
 
-echo "Lambda bundle for version ${VERSION} (as ${ZIP_FILE_NAME}) created at ./${BUNDLE_DIR}/${ZIP_FILE_NAME}"
+SHA256_HEX="$(openssl dgst -sha256 -r "${BUNDLE_DIR}/${ZIP_FILE_NAME}" | cut -d' ' -f1)"
+CODE_SHA256="$(openssl dgst -sha256 -binary "${BUNDLE_DIR}/${ZIP_FILE_NAME}" | openssl base64)"
+
+echo "Lambda bundle for collector ${COLLECTOR_VERSION} created at ./${BUNDLE_DIR}/${ZIP_FILE_NAME}"
+echo "  SHA-256 (hex):              ${SHA256_HEX}"
+echo "  AWS Lambda CodeSha256:      ${CODE_SHA256}"
 echo "Bundle complete."

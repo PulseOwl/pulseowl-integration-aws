@@ -32,6 +32,14 @@ Parameters:
   LambdaArtifactsS3Bucket:
     Type: String
     Description: The S3 bucket name where the Lambda function ZIP files are stored. DO NOT CHANGE THIS VALUE.
+  CollectorCodeSha256:
+    Type: String
+    Description: >
+      AWS Lambda CodeSha256 (base64 SHA-256) of pulseowl-collector-v1.5.1.zip, listed in the GitHub release notes.
+      Stack creation fails if the ZIP does not match. Only change this if you host your own build.
+    Default: '9TtPxN3X9xOsPl8CpgFTWr973k3NJBVXnFP+6onXKwo='
+    AllowedPattern: '^[A-Za-z0-9+/]{43}=$'
+    ConstraintDescription: Must be a base64-encoded SHA-256 digest (44 characters ending in =).
   InstallationReportEndpoint:
     Type: String
     Description: Endpoint for PulseOwl integration installation reporting. DO NOT CHANGE THIS VALUE.
@@ -43,7 +51,7 @@ Mappings:
     TagMap:
       Managed: 'true'
       Component: 'collector'
-      TemplateVersion: '1.5.1'
+      TemplateVersion: '1.6.0'
       Monitor: 'false'
 
 Resources:
@@ -364,7 +372,7 @@ Resources:
       Handler: index.handler
       Code:
         S3Bucket: !Sub '${LambdaArtifactsS3Bucket}-${AWS::Region}'
-        S3Key: pulseowl-collector-v1.x.x.zip
+        S3Key: pulseowl-collector-v1.5.1.zip
       Timeout: 600
       MemorySize: 512
       Environment:
@@ -387,6 +395,15 @@ Resources:
           Value: !Ref WorkspaceId
         - Key: 'pulseowl:monitor'
           Value: !FindInMap [CommonTags, TagMap, Monitor]
+
+  # Lambda only publishes this version if its SHA-256 of the deployed ZIP equals CollectorCodeSha256,
+  # otherwise the stack rolls back before the schedule is created. The schedule only invokes this version.
+  PulseOwlCollectorVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref PulseOwlCollector
+      CodeSha256: !Ref CollectorCodeSha256
+      Description: PulseOwl collector 1.5.1
 
   PulseOwlScheduleGroup:
     Type: AWS::Scheduler::ScheduleGroup
@@ -432,7 +449,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !GetAtt PulseOwlCollector.Arn
+                Resource: !Ref PulseOwlCollectorVersion
       Tags:
         - Key: 'pulseowl:managed'
           Value: !FindInMap [CommonTags, TagMap, Managed]
@@ -460,7 +477,7 @@ Resources:
       FlexibleTimeWindow:
         Mode: 'OFF'
       Target:
-        Arn: !GetAtt PulseOwlCollector.Arn
+        Arn: !Ref PulseOwlCollectorVersion
         RoleArn: !GetAtt PulseOwlSchedulerRole.Arn
         RetryPolicy:
           MaximumRetryAttempts: 2

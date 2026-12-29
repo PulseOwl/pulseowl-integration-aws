@@ -12,6 +12,12 @@ All notable changes to the AWS CloudFormation template will be documented here.
 
 ### [Unreleased]
 
+### [1.6.0] - 2026-12-29
+
+- **Added**: `CollectorCodeSha256` parameter and `PulseOwlCollectorVersion` (`AWS::Lambda::Version`). Lambda only publishes the version if its SHA-256 of the collector ZIP matches `CollectorCodeSha256`; otherwise stack creation fails and rolls back before the schedule is created. The default is the `CodeSha256` published in the GitHub release notes for the pinned collector version.
+- **Changed**: `PulseOwlCollector` now loads an immutable, versioned ZIP (`pulseowl-collector-v1.5.1.zip`) instead of the floating `pulseowl-collector-v1.x.x.zip`.
+- **Changed**: `PulseOwlCollectorScheduler` now invokes the verified `PulseOwlCollectorVersion` instead of `$LATEST`, and `PulseOwlSchedulerRole` can only invoke that version.
+
 ### [1.5.1] - 2026-12-28
 
 - **Changed**: Redacted `ResponseURL` (CloudFormation's presigned callback URL) from incoming custom resource event logs in `SSMParameterHelperLambda`.
