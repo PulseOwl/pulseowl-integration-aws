@@ -12,6 +12,10 @@ All notable changes to the AWS CloudFormation template will be documented here.
 
 ### [Unreleased]
 
+### [1.6.1] - 2026-12-30
+
+- **Changed**: Tightened `AllowedPattern` on `CollectorDataApiEndpoint` and `InstallationReportEndpoint` to PulseOwl integrations hosts (`integrations.pulseowl.dev` and `integrations-<env>.pulseowl.dev`). Lookalike hosts such as `integrations.pulseowl.dev.evil.com` are rejected at stack creation.
+
 ### [1.6.0] - 2026-12-29
 
 - **Added**: `CollectorCodeSha256` parameter and `PulseOwlCollectorVersion` (`AWS::Lambda::Version`). Lambda only publishes the version if its SHA-256 of the collector ZIP matches `CollectorCodeSha256`; otherwise stack creation fails and rolls back before the schedule is created. The default is the `CodeSha256` published in the GitHub release notes for the pinned collector version.

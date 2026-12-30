@@ -27,8 +27,8 @@ Parameters:
   CollectorDataApiEndpoint:
     Type: String
     Description: The API endpoint for the PulseOwl collector to send data to. DO NOT CHANGE THIS VALUE.
-    AllowedPattern: '^https://.+'
-    ConstraintDescription: Must be a valid HTTPS URL starting with https://.
+    AllowedPattern: '^https://integrations(-[a-z0-9]+)?\.pulseowl\.dev(/[A-Za-z0-9._~/?&=%-]*)?$'
+    ConstraintDescription: Must be an HTTPS URL on integrations.pulseowl.dev or integrations-<env>.pulseowl.dev (for example integrations-stg.pulseowl.dev).
   LambdaArtifactsS3Bucket:
     Type: String
     Description: The S3 bucket name where the Lambda function ZIP files are stored. DO NOT CHANGE THIS VALUE.
@@ -43,15 +43,15 @@ Parameters:
   InstallationReportEndpoint:
     Type: String
     Description: Endpoint for PulseOwl integration installation reporting. DO NOT CHANGE THIS VALUE.
-    AllowedPattern: '^https://.+'
-    ConstraintDescription: Must be a valid HTTPS URL starting with https://.
+    AllowedPattern: '^https://integrations(-[a-z0-9]+)?\.pulseowl\.dev(/[A-Za-z0-9._~/?&=%-]*)?$'
+    ConstraintDescription: Must be an HTTPS URL on integrations.pulseowl.dev or integrations-<env>.pulseowl.dev (for example integrations-stg.pulseowl.dev).
 
 Mappings:
   CommonTags:
     TagMap:
       Managed: 'true'
       Component: 'collector'
-      TemplateVersion: '1.6.0'
+      TemplateVersion: '1.6.1'
       Monitor: 'false'
 
 Resources:
