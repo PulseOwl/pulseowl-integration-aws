@@ -67,7 +67,7 @@ If your security policy requires deploying Lambda code exclusively from your own
    ./scripts/bundle-aws-integration.sh v1
    ```
 
-   This creates `dist/pulseowl-collector-v<version>.zip` and prints its `CodeSha256`.
+   This installs the exact dependency versions from `pnpm-lock.yaml` (`--frozen-lockfile`), creates `dist/pulseowl-collector-v<version>.zip`, and prints its `CodeSha256`.
 
 2. Upload the ZIP, keeping its file name as the object key, to an S3 bucket in the target AWS region named `<your-bucket-prefix>-<aws-region>` (for example, `acme-pulseowl-artifacts-us-east-1`).
 

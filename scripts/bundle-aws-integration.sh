@@ -60,11 +60,20 @@ echo "Copying source code ('${SOURCE_FILE_BASENAME}' as index.js) and 'package.j
 cp "${SOURCE_FILE_PATH}" "${BUNDLE_DIR}/index.js"
 cp "package.json" "${BUNDLE_DIR}/package.json"
 
+PNPM_INSTALL_ARGS=(--prod --no-optional --ignore-scripts --config.node-linker=hoisted)
+# With a lockfile (the public repo), install exactly the dependency tree of the published ZIP.
+# Without one (a new release), dependencies are resolved and the generated lockfile is bundled.
+if [ -f "pnpm-lock.yaml" ]; then
+  echo "Using 'pnpm-lock.yaml' with --frozen-lockfile..."
+  cp "pnpm-lock.yaml" "${BUNDLE_DIR}/pnpm-lock.yaml"
+  PNPM_INSTALL_ARGS+=(--frozen-lockfile)
+fi
+
 echo "Installing production dependencies in '${BUNDLE_DIR}'..."
 # Create an empty pnpm-workspace.yaml file to isolate the workspace
 (cd "${BUNDLE_DIR}" && touch pnpm-workspace.yaml)
 # Use a subshell for 'cd' to keep the main script's CWD unchanged
-(cd "${BUNDLE_DIR}" && pnpm install --prod --no-optional --ignore-scripts --config.node-linker=hoisted)
+(cd "${BUNDLE_DIR}" && pnpm install "${PNPM_INSTALL_ARGS[@]}")
 
 echo "Cleaning up unnecessary files in '${BUNDLE_DIR}'..."
 rm -rf "${BUNDLE_DIR}/.pnpm-store" || true
